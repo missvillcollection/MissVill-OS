@@ -23,58 +23,74 @@ function doGet() {
 }
 
 function doPost(e) {
-  let response;
-
+  let lock;
   try {
     const payload = parsePayload_(e);
+    if (payload && ["selfProfile", "history", "leaveList", "leaveRequest", "adminAttendance", "adminLeaves", "adminDecide"].includes(payload.action)) {
+      return ss_selfResponse_(payload);
+    }
+    if (payload && payload.action === "register") return jsonResponse_(registerMon_(payload));
+
     validatePayload_(payload);
+    const uid = ss_verifyLine_(payload.idToken);
+    lock = LockService.getScriptLock();
+    if (!lock.tryLock(15000)) ss_fail_("BUSY", "ระบบกำลังทำงาน กรุณาลองใหม่");
+    ss_limited_(uid);
 
-    const ss = SpreadsheetApp.openById(ATTENDANCE_CONFIG.SPREADSHEET_ID);
-    const employeeSheet = ss.getSheetByName(ATTENDANCE_CONFIG.EMPLOYEES_SHEET);
-    const attendanceSheet = ss.getSheetByName(ATTENDANCE_CONFIG.ATTENDANCE_SHEET);
-
-    if (!employeeSheet) throw new Error("ไม่พบชีต Employees");
-    if (!attendanceSheet) throw new Error("ไม่พบชีต Attendance");
-
-    const employee = findEmployee_(employeeSheet, payload.lineUserId);
-    if (!employee) {
-      throw new Error("ไม่พบ LINE User ID นี้ในชีต Employees");
+    const db = ss_db_();
+    const employees = ss_table_(db, ATTENDANCE_CONFIG.EMPLOYEES_SHEET, ["LINE User ID", "Employee ID"]);
+    const matches = employees.values.slice(1).filter(row => String(row[employees.map["LINE User ID"]]).trim() === uid);
+    if (matches.length !== 1) ss_fail_("EMPLOYEE", "กรุณาตรวจสอบการผูกบัญชี LINE กับผู้ดูแล");
+    const employee = findEmployee_(employees.sheet, uid);
+    if (!employee.employeeId || employees.values.slice(1).filter(row => String(row[employees.map["Employee ID"]]).trim() === employee.employeeId).length !== 1) {
+      ss_fail_("EMPLOYEE", "ข้อมูลพนักงานไม่ถูกต้อง");
     }
 
+    const attendanceSheet = db.getSheetByName(ATTENDANCE_CONFIG.ATTENDANCE_SHEET);
+    if (!attendanceSheet) ss_fail_("SCHEMA", "ไม่พบชีต Attendance");
+    const rows = attendanceSheet.getDataRange().getValues();
+    const headers = headerMap_(rows[0]);
+    const isClockIn = payload.action === "clockin";
+    const inColumn = headerIndex_(headers, ["เวลาเช็คอิน", "เวลาเช็กอิน", "Clock In"]);
+    const outColumn = headerIndex_(headers, ["เวลาเช็คเอาท์", "เวลาเช็กเอาต์", "เวลาเช็คออก", "Clock Out"]);
+    if (headerIndex_(headers, ["Employee ID"]) < 0 || inColumn < 0 || outColumn < 0) {
+      ss_fail_("SCHEMA", "คอลัมน์บันทึกเวลาไม่ครบ");
+    }
+    const openRow = findOpenRow_(rows, headers, employee);
+    if (isClockIn && openRow) ss_fail_("ALREADY_IN", "มี Clock In ที่ยังไม่ได้ Clock Out อยู่แล้ว");
+    if (!isClockIn && !openRow) ss_fail_("NO_CLOCK_IN", "ไม่พบรายการ Clock In ที่รอ Clock Out");
+
     const serverTime = new Date();
-    const photoUrl = savePhoto_(
-      payload.photoDataUrl,
-      employee.employeeId,
-      payload.action,
-      serverTime
-    );
-
-    const result =
-      payload.action === "clockin"
-        ? clockIn_(attendanceSheet, employee, payload, photoUrl, serverTime)
-        : clockOut_(attendanceSheet, employee, payload, photoUrl, serverTime);
-
-    response = {
+    const photoUrl = savePhoto_(payload.photoDataUrl, employee.employeeId, payload.action, serverTime);
+    const result = isClockIn
+      ? clockIn_(attendanceSheet, employee, payload, photoUrl, serverTime)
+      : clockOut_(attendanceSheet, employee, payload, photoUrl, serverTime);
+    SpreadsheetApp.flush();
+    const recordedAt = attendanceSheet.getRange(result.row, (isClockIn ? inColumn : outColumn) + 1).getValue();
+    if (!(recordedAt instanceof Date) || Math.abs(recordedAt.getTime() - serverTime.getTime()) >= 1000) {
+      ss_fail_("WRITE_UNCERTAIN", "ยังยืนยันผลไม่ได้ กรุณาตรวจประวัติก่อนส่งใหม่");
+    }
+    return jsonResponse_({
       ok: true,
-      message: payload.action === "clockin" ? "Clock In สำเร็จ" : "Clock Out สำเร็จ",
+      message: isClockIn ? "Clock In สำเร็จ" : "Clock Out สำเร็จ",
       employeeId: employee.employeeId,
       employeeName: employee.employeeName,
       row: result.row,
-      serverTime: Utilities.formatDate(
-        serverTime,
-        ATTENDANCE_CONFIG.TIMEZONE,
-        "dd/MM/yyyy HH:mm:ss"
-      ),
-    };
+      serverTime: Utilities.formatDate(serverTime, ATTENDANCE_CONFIG.TIMEZONE, "dd/MM/yyyy HH:mm:ss"),
+    });
   } catch (error) {
-    console.error(error);
-    response = {
+    return jsonResponse_({
       ok: false,
-      message: error && error.message ? error.message : String(error),
-    };
+      code: error.code || "SERVER",
+      message: error.code ? error.message : "ยังยืนยันผลไม่ได้ กรุณาตรวจสถานะก่อนส่งใหม่",
+    });
+  } finally {
+    if (lock && lock.hasLock()) lock.releaseLock();
   }
+}
 
-  return postMessageOutput_(response);
+function jsonResponse_(response) {
+  return ContentService.createTextOutput(JSON.stringify(response)).setMimeType(ContentService.MimeType.JSON);
 }
 
 function parsePayload_(e) {
@@ -100,13 +116,14 @@ function validatePayload_(payload) {
     throw new Error("action ไม่ถูกต้อง");
   }
 
-  if (!payload.lineUserId) throw new Error("ไม่พบ LINE User ID");
-  if (typeof payload.latitude !== "number") throw new Error("Latitude ไม่ถูกต้อง");
-  if (typeof payload.longitude !== "number") throw new Error("Longitude ไม่ถูกต้อง");
+  if (!Number.isFinite(payload.latitude) || Math.abs(payload.latitude) > 90) throw new Error("Latitude ไม่ถูกต้อง");
+  if (!Number.isFinite(payload.longitude) || Math.abs(payload.longitude) > 180) throw new Error("Longitude ไม่ถูกต้อง");
 
   if (
     !payload.photoDataUrl ||
-    !String(payload.photoDataUrl).startsWith("data:image/")
+    typeof payload.photoDataUrl !== "string" ||
+    payload.photoDataUrl.length > 6000000 ||
+    !/^data:image\/(?:jpeg|jpg|png);base64,[A-Za-z0-9+/]+=*$/.test(payload.photoDataUrl)
   ) {
     throw new Error("ไม่พบรูปถ่าย");
   }
@@ -160,8 +177,9 @@ function clockIn_(sheet, employee, payload, photoUrl, serverTime) {
   set_(row, map, ["Longitude"], payload.longitude);
   set_(row, map, ["ความแม่นยำ GPS (เมตร)", "ความแม่นยำ GPS"], payload.accuracy);
   set_(row, map, ["รูปเช็คอิน", "รูปเช็กอิน"], photoUrl);
+  set_(row, map, ["สถานที่"], ["Office", "Platinum", "Remote"].includes(payload.workplace) ? payload.workplace : "");
   set_(row, map, ["สถานะ"], "Clocked In");
-  set_(row, map, ["อุปกรณ์ / Browser", "อุปกรณ์/Browser"], payload.userAgent || "");
+  set_(row, map, ["อุปกรณ์ / Browser", "อุปกรณ์/Browser"], "Browser: " + String(payload.userAgent || "").slice(0, 300));
   set_(row, map, ["เวลาที่ระบบบันทึก"], serverTime);
 
   sheet.appendRow(row);
@@ -286,14 +304,3 @@ function normalize_(value) {
     .replace(/[\s_\-()/.]+/g, "");
 }
 
-function postMessageOutput_(response) {
-  const json = JSON.stringify(response).replace(/</g, "\\u003c");
-
-  return HtmlService.createHtmlOutput(
-    "<!doctype html><html><body><script>" +
-      "window.parent.postMessage(" +
-      json +
-      ", '*');" +
-      "</script></body></html>"
-  );
-}
