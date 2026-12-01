@@ -280,6 +280,39 @@ async function submitLeave() {
           escapeHtml(message).replace(/\n/g, "<br>");
       }
 
+      function showRegistration() {
+        statusElement.className = "status";
+        statusElement.innerHTML = `
+          <strong>ลงทะเบียน LINE สำหรับม่อน (EMP009)</strong>
+          <form id="registrationForm">
+            <label for="inviteCode">รหัสเชิญส่วนตัวจากผู้ดูแล</label>
+            <input id="inviteCode" required autocomplete="off" maxlength="32"
+              pattern="[a-fA-F0-9]{32}" style="width:100%;padding:12px">
+            <button class="action-button" type="submit">ส่งคำขอลงทะเบียน</button>
+          </form>
+          <p id="registrationStatus" role="status">ผู้ดูแลจะตรวจตัวบุคคลก่อนผูกบัญชี LINE</p>
+        `;
+        const form = document.getElementById("registrationForm");
+        const button = form.querySelector("button");
+        const status = document.getElementById("registrationStatus");
+        form.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          if (button.disabled) return;
+          button.disabled = true;
+          status.textContent = "กำลังส่งคำขอลงทะเบียน...";
+          try {
+            const inviteCode = document.getElementById("inviteCode").value.trim().toLowerCase();
+            const result = await rpc({action: "register", inviteCode});
+            if (result.ok && (result.pending || result.bound)) form.remove();
+            status.textContent = result.message || "กรุณาตรวจสอบสถานะกับผู้ดูแล";
+          } catch (error) {
+            status.textContent = error.message;
+          } finally {
+            button.disabled = false;
+          }
+        });
+      }
+
       function readAction() {
         const params = new URLSearchParams(window.location.search);
         let action = params.get("action");
@@ -288,7 +321,7 @@ async function submitLeave() {
           const liffState = params.get("liff.state");
 
           if (liffState) {
-            const decodedState = decodeURIComponent(liffState);
+            const decodedState = liffState;
             const stateQuery = decodedState.includes("?")
               ? decodedState.split("?")[1]
               : decodedState;
@@ -326,6 +359,11 @@ async function submitLeave() {
           if (currentProfile.pictureUrl) {
             profileImageElement.src = currentProfile.pictureUrl;
             profileImageElement.style.display = "inline-block";
+          }
+
+          if (currentAction === "register") {
+            showRegistration();
+            return;
           }
 
           if (currentAction === "clockin" || currentAction === "clockout") {
@@ -598,7 +636,10 @@ async function submitLeave() {
         await showLiveCamera();
       }
 
+      let attendanceSubmitting = false;
+
       function confirmAttendance() {
+        if (attendanceSubmitting) return;
         if (!capturedPhoto || !currentLocation || !currentProfile) {
           showError("ข้อมูลยังไม่ครบ กรุณาถ่ายรูปและเปิด GPS ใหม่อีกครั้ง");
           return;
@@ -614,8 +655,6 @@ async function submitLeave() {
 
         const payload = {
           action: currentAction,
-          lineUserId: currentProfile.userId,
-          lineDisplayName: currentProfile.displayName,
           latitude: currentLocation.latitude,
           longitude: currentLocation.longitude,
           accuracy: currentLocation.accuracy,
@@ -623,77 +662,31 @@ async function submitLeave() {
           photoDataUrl: capturedPhoto,
           userAgent: navigator.userAgent,
         };
+        attendanceSubmitting = true;
         submitAttendance(payload);
       }
 
-      let attendanceTimeout = null;
-      let pendingAttendanceAction = null;
-
-      function submitAttendance(payload) {
-  pendingAttendanceAction = payload.action;
-
-  statusElement.className = "status";
-  statusElement.innerHTML = `
-    <strong>
-      กำลังบันทึก ${
-        payload.action === "clockin" ? "Clock In" : "Clock Out"
-      }...
-    </strong><br><br>
-    กรุณาอย่าปิดหน้านี้
-  `;
-
-  const frameName = "attendanceApiFrame";
-  let iframe = document.getElementById(frameName);
-
-  if (!iframe) {
-    iframe = document.createElement("iframe");
-    iframe.id = frameName;
-    iframe.name = frameName;
-    iframe.style.display = "none";
-    document.body.appendChild(iframe);
-  }
-
-  const form = document.createElement("form");
-  form.method = "POST";
-  form.action = ATTENDANCE_API_URL;
-  form.target = frameName;
-  form.style.display = "none";
-
-  const input = document.createElement("input");
-  input.type = "hidden";
-  input.name = "payload";
-  input.value = JSON.stringify(payload);
-
-  form.appendChild(input);
-  document.body.appendChild(form);
-  form.submit();
-  form.remove();
-
-        clearTimeout(attendanceTimeout);
-
-        const submittedAt = new Date();
-
-        attendanceTimeout = window.setTimeout(function () {
-  const label =
-    payload.action === "clockout"
-      ? "Clock Out เรียบร้อยแล้ว"
-      : "Clock In เรียบร้อยแล้ว";
-
-  statusElement.className = "status success";
-  statusElement.innerHTML = `
-    <strong>${label}</strong><br><br>
-    ชื่อ: ${escapeHtml(currentProfile.displayName)}<br>
-    เวลา: ${escapeHtml(
-      submittedAt.toLocaleString("th-TH", {
-        timeZone: "Asia/Bangkok",
-      })
-    )}<br>
-    สถานที่: ${escapeHtml(payload.workplace || "-")}<br>
-    GPS Accuracy: ${
-      currentLocation ? currentLocation.accuracy : "-"
-    } เมตร
-  `;
-        }, 3000);
+      async function submitAttendance(payload) {
+        try {
+          const result = await rpc(payload);
+          if (!result.ok) {
+            showError(result.message || "บันทึกไม่สำเร็จ");
+            return;
+          }
+          if (!Number.isInteger(result.row) || result.row < 2 || !result.serverTime) {
+            throw new Error("ระบบยังไม่ยืนยันการบันทึก กรุณาตรวจประวัติก่อนส่งใหม่");
+          }
+          statusElement.className = "status success";
+          statusElement.innerHTML =
+            '<strong>' + escapeHtml(result.message) + '</strong><br><br>' +
+            'ชื่อ: ' + escapeHtml(result.employeeName) + '<br>' +
+            'เวลา: ' + escapeHtml(result.serverTime) + '<br>' +
+            'สถานที่: ' + escapeHtml(payload.workplace || "-");
+        } catch (error) {
+          showError(error.message + "\nกรุณาตรวจประวัติก่อนลงเวลาอีกครั้ง");
+        } finally {
+          attendanceSubmitting = false;
+        }
       }
 
       let selectedWorkplace = "";
@@ -714,32 +707,6 @@ async function submitLeave() {
   }
 
   requestLocationAndCamera();
-}
-      function handleAttendanceResponse(event) {
-  const data = event.data;
-
-  if (
-    !data ||
-    typeof data !== "object" ||
-    typeof data.ok !== "boolean"
-  ) {
-    return;
-  }
-
-  if (!data.ok) {
-    showError(data.message || "บันทึกไม่สำเร็จ");
-    return;
-  }
-
-  statusElement.className = "status success";
-  statusElement.innerHTML = `
-    <strong>${escapeHtml(data.message)}</strong><br><br>
-    ชื่อ: ${escapeHtml(
-      data.employeeName || currentProfile.displayName
-    )}<br>
-    เวลา: ${escapeHtml(data.serverTime)}<br>
-    GPS Accuracy: ${currentLocation.accuracy} เมตร
-  `;
 }
       function stopCamera() {
         if (cameraStream) {
